@@ -1469,15 +1469,14 @@ BEGIN
 
   v_next_level := v_previous_level + 100;
 
-  -- Prevent partial advancement: ensure no eligible student is out of sync with cohort level
+  -- Prevent partial advancement: ensure no student in the cohort is out of sync with cohort level
   SELECT COUNT(*) INTO v_inconsistent_count
   FROM public.student_profiles sp
   WHERE sp.cohort_id = v_cohort.id
-    AND sp.approval_status IN ('pending', 'approved')
     AND sp.academic_level <> v_previous_level;
 
   IF v_inconsistent_count > 0 THEN
-    RAISE EXCEPTION 'Cannot advance cohort: % eligible student(s) are not at level %', v_inconsistent_count, v_previous_level;
+    RAISE EXCEPTION 'Cannot advance cohort: % student profile(s) in cohort are not at level %', v_inconsistent_count, v_previous_level;
   END IF;
 
   -- Narrowly scoped transaction-local bypasses checked alongside is_developer_admin()
@@ -1487,11 +1486,11 @@ BEGIN
   SET current_level = v_next_level
   WHERE id = v_cohort.id;
 
-  -- Collective atomic advancement for every eligible (pending or approved) student in the cohort
+  -- Collective atomic advancement for EVERY student profile in the cohort
+  -- (including rejected profiles, leaving approval_status completely unchanged)
   UPDATE public.student_profiles
   SET academic_level = v_next_level
-  WHERE cohort_id = v_cohort.id
-    AND approval_status IN ('pending', 'approved');
+  WHERE cohort_id = v_cohort.id;
 
   GET DIAGNOSTICS v_updated_count = ROW_COUNT;
 
