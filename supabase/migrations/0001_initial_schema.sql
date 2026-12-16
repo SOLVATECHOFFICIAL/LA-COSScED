@@ -173,6 +173,8 @@ CREATE TABLE public.student_profiles (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE UNIQUE INDEX uq_student_profiles_email_lower
+  ON public.student_profiles (lower(email));
 CREATE INDEX idx_student_profiles_department ON public.student_profiles (department_id);
 CREATE INDEX idx_student_profiles_cohort ON public.student_profiles (cohort_id);
 CREATE INDEX idx_student_profiles_approval_status ON public.student_profiles (approval_status);
@@ -336,6 +338,19 @@ AS $$
     AND sp.approval_status = 'approved';
 $$;
 
+CREATE OR REPLACE FUNCTION public.current_student_academic_level()
+RETURNS smallint
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT sp.academic_level
+  FROM public.student_profiles sp
+  WHERE sp.id = auth.uid()
+    AND sp.approval_status = 'approved';
+$$;
+
 CREATE OR REPLACE FUNCTION public.is_active_general_hoc()
 RETURNS boolean
 LANGUAGE sql
@@ -437,6 +452,9 @@ BEGIN
   IF NEW.hoc_confirmed IS DISTINCT FROM OLD.hoc_confirmed THEN
     NEW.hoc_confirmed_by := auth.uid();
     NEW.hoc_confirmed_at := now();
+  ELSIF NEW.hoc_confirmed_by IS DISTINCT FROM OLD.hoc_confirmed_by
+        OR NEW.hoc_confirmed_at IS DISTINCT FROM OLD.hoc_confirmed_at THEN
+    RAISE EXCEPTION 'Cannot manually alter confirmation metadata';
   END IF;
 
   RETURN NEW;
@@ -449,6 +467,7 @@ CREATE TRIGGER trg_guard_department_update
 
 -- Student profile insert guard:
 --   - Binds id to auth.uid() (for student registrations)
+--   - Requires confirmed auth.users email (email_confirmed_at IS NOT NULL)
 --   - Derives and verifies email strictly from auth.users.email
 --   - Ignores client-supplied cohort_id and academic_level; assigns active cohort
 --     and that cohort's current_level (starting at 100, or 200/300/400 if advanced)
@@ -462,17 +481,27 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_auth_email text;
+  v_email_confirmed_at timestamptz;
   v_current_cohort_id uuid;
   v_current_level smallint;
   v_dept_active boolean;
 BEGIN
-  -- Always derive authoritative email from auth.users (never trust arbitrary client email)
-  SELECT au.email INTO v_auth_email
+  IF NOT public.is_developer_admin() AND NEW.id <> auth.uid() THEN
+    RAISE EXCEPTION 'Cannot create profile for another user';
+  END IF;
+
+  -- Always derive authoritative email and confirmation status from auth.users
+  SELECT au.email, au.email_confirmed_at
+  INTO v_auth_email, v_email_confirmed_at
   FROM auth.users au
   WHERE au.id = NEW.id;
 
   IF v_auth_email IS NULL OR char_length(trim(v_auth_email)) = 0 THEN
     RAISE EXCEPTION 'Authenticated auth.users email is required before creating a student profile';
+  END IF;
+
+  IF v_email_confirmed_at IS NULL THEN
+    RAISE EXCEPTION 'Email address must be confirmed before creating a student profile';
   END IF;
 
   IF NEW.email IS NOT NULL
@@ -482,10 +511,6 @@ BEGIN
   END IF;
 
   NEW.email := lower(trim(v_auth_email));
-
-  IF NOT public.is_developer_admin() AND NEW.id <> auth.uid() THEN
-    RAISE EXCEPTION 'Cannot create profile for another user';
-  END IF;
 
   -- Retrieve the active current cohort with FOR SHARE to serialize cleanly
   -- against concurrent advance_current_cohort() transactions
@@ -628,6 +653,7 @@ CREATE TABLE public.community_posts (
   body text NOT NULL CHECK (char_length(trim(body)) > 0),
   department_id uuid REFERENCES public.departments(id) ON DELETE SET NULL,
   public_author_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+  public_author_name text,
   official_role_label text CHECK (
     official_role_label IN ('general_hoc', 'department_hoc', 'developer_admin')
   ),
@@ -639,13 +665,24 @@ CREATE TABLE public.community_posts (
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT chk_post_anonymity_integrity CHECK (
     (post_kind = 'anonymous'
+      AND department_id IS NULL
       AND public_author_id IS NULL
+      AND public_author_name IS NULL
       AND official_role_label IS NULL
       AND official_appointment_id IS NULL)
     OR
     (post_kind = 'official'
       AND public_author_id IS NOT NULL
+      AND public_author_name IS NOT NULL
       AND official_role_label IS NOT NULL)
+  ),
+  CONSTRAINT chk_post_role_appointment_consistency CHECK (
+    (official_role_label IN ('general_hoc', 'department_hoc') AND official_appointment_id IS NOT NULL)
+    OR (
+      official_role_label IS DISTINCT FROM 'general_hoc'
+      AND official_role_label IS DISTINCT FROM 'department_hoc'
+      AND official_appointment_id IS NULL
+    )
   ),
   CONSTRAINT chk_dept_hoc_official_post_requires_department CHECK (
     official_role_label IS DISTINCT FROM 'department_hoc' OR department_id IS NOT NULL
@@ -764,8 +801,9 @@ CREATE TABLE public.community_comments (
   parent_comment_id uuid REFERENCES public.community_comments(id) ON DELETE CASCADE,
   is_anonymous boolean NOT NULL DEFAULT true,
   public_author_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+  public_author_name text,
   official_role_label text CHECK (
-    official_role_label IN ('general_hoc', 'department_hoc', 'developer_admin')
+    official_role_label IN ('verified_student', 'general_hoc', 'department_hoc', 'developer_admin')
   ),
   official_appointment_id uuid REFERENCES public.leadership_appointments(id) ON DELETE SET NULL,
   body text NOT NULL CHECK (char_length(trim(body)) > 0),
@@ -775,12 +813,22 @@ CREATE TABLE public.community_comments (
   CONSTRAINT chk_comment_anonymity_integrity CHECK (
     (is_anonymous = true
       AND public_author_id IS NULL
+      AND public_author_name IS NULL
       AND official_role_label IS NULL
       AND official_appointment_id IS NULL)
     OR
     (is_anonymous = false
       AND public_author_id IS NOT NULL
+      AND public_author_name IS NOT NULL
       AND official_role_label IS NOT NULL)
+  ),
+  CONSTRAINT chk_comment_role_appointment_consistency CHECK (
+    (official_role_label IN ('general_hoc', 'department_hoc') AND official_appointment_id IS NOT NULL)
+    OR (
+      official_role_label IS DISTINCT FROM 'general_hoc'
+      AND official_role_label IS DISTINCT FROM 'department_hoc'
+      AND official_appointment_id IS NULL
+    )
   )
 );
 
@@ -818,6 +866,8 @@ BEGIN
     UPDATE public.community_posts SET comment_count = comment_count + 1 WHERE id = NEW.post_id;
   ELSIF TG_OP = 'UPDATE' AND OLD.is_deleted = false AND NEW.is_deleted = true THEN
     UPDATE public.community_posts SET comment_count = GREATEST(comment_count - 1, 0) WHERE id = NEW.post_id;
+  ELSIF TG_OP = 'UPDATE' AND OLD.is_deleted = true AND NEW.is_deleted = false THEN
+    UPDATE public.community_posts SET comment_count = comment_count + 1 WHERE id = NEW.post_id;
   ELSIF TG_OP = 'DELETE' AND OLD.is_deleted = false THEN
     UPDATE public.community_posts SET comment_count = GREATEST(comment_count - 1, 0) WHERE id = OLD.post_id;
   END IF;
@@ -842,9 +892,14 @@ BEGIN
     RETURN NEW;
   END IF;
 
+  IF OLD.is_deleted = true AND NEW.is_deleted = false THEN
+    RAISE EXCEPTION 'Cannot restore a deleted community post';
+  END IF;
+
   IF NEW.post_kind IS DISTINCT FROM OLD.post_kind
      OR NEW.department_id IS DISTINCT FROM OLD.department_id
      OR NEW.public_author_id IS DISTINCT FROM OLD.public_author_id
+     OR NEW.public_author_name IS DISTINCT FROM OLD.public_author_name
      OR NEW.official_role_label IS DISTINCT FROM OLD.official_role_label
      OR NEW.official_appointment_id IS DISTINCT FROM OLD.official_appointment_id
      OR NEW.like_count IS DISTINCT FROM OLD.like_count
@@ -871,10 +926,15 @@ BEGIN
     RETURN NEW;
   END IF;
 
+  IF OLD.is_deleted = true AND NEW.is_deleted = false THEN
+    RAISE EXCEPTION 'Cannot restore a deleted community comment';
+  END IF;
+
   IF NEW.post_id IS DISTINCT FROM OLD.post_id
      OR NEW.parent_comment_id IS DISTINCT FROM OLD.parent_comment_id
      OR NEW.is_anonymous IS DISTINCT FROM OLD.is_anonymous
      OR NEW.public_author_id IS DISTINCT FROM OLD.public_author_id
+     OR NEW.public_author_name IS DISTINCT FROM OLD.public_author_name
      OR NEW.official_role_label IS DISTINCT FROM OLD.official_role_label
      OR NEW.official_appointment_id IS DISTINCT FROM OLD.official_appointment_id THEN
     RAISE EXCEPTION 'Cannot alter comment authorship, anonymity, or thread parent';
@@ -981,7 +1041,7 @@ ALTER TABLE public.timetable_versions ENABLE ROW LEVEL SECURITY;
 
 CREATE TABLE public.academic_resources (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  department_id uuid NOT NULL REFERENCES public.departments(id) ON DELETE RESTRICT,
+  department_id uuid REFERENCES public.departments(id) ON DELETE RESTRICT,
   cohort_id uuid NOT NULL REFERENCES public.cohorts(id) ON DELETE RESTRICT,
   academic_level smallint NOT NULL CHECK (academic_level IN (100, 200, 300, 400)),
   resource_kind public.academic_resource_kind NOT NULL,
@@ -1002,7 +1062,11 @@ CREATE TABLE public.academic_resources (
   is_published boolean NOT NULL DEFAULT true,
   uploaded_by uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
   created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT chk_academic_resource_dept_scope CHECK (
+    access_scope = 'cohort_approved'
+    OR (access_scope = 'department_approved' AND department_id IS NOT NULL)
+  )
 );
 
 CREATE INDEX idx_academic_resources_dept_level
@@ -1014,29 +1078,118 @@ CREATE TRIGGER trg_academic_resources_updated_at
 
 ALTER TABLE public.academic_resources ENABLE ROW LEVEL SECURITY;
 
--- Enforce uploader/creator identity on academic writes
+-- Enforce uploader/creator identity and strict departmental authority scope
+-- on all academic writes. General HOC has ZERO write privileges here.
 CREATE OR REPLACE FUNCTION public.guard_academic_write_actor()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
+DECLARE
+  v_current_cohort_id uuid;
+  v_current_level smallint;
+  v_parent_dept_id uuid;
+  v_parent_scope public.resource_access_scope;
 BEGIN
-  IF NOT public.is_developer_admin() THEN
-    IF TG_TABLE_NAME = 'timetables' THEN
-      IF TG_OP = 'INSERT' THEN
-        NEW.created_by := auth.uid();
-      ELSIF NEW.department_id IS DISTINCT FROM OLD.department_id THEN
-        RAISE EXCEPTION 'Departmental HOC cannot move a timetable to another department';
+  IF public.is_developer_admin() THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_TABLE_NAME = 'timetables' THEN
+    IF TG_OP = 'INSERT' THEN
+      NEW.created_by := auth.uid();
+
+      IF NEW.department_id IS NULL OR NOT public.is_active_department_hoc(NEW.department_id) THEN
+        RAISE EXCEPTION 'Only an active departmental HOC can create timetables for their department';
       END IF;
-    ELSIF TG_TABLE_NAME IN ('timetable_versions', 'academic_resources') THEN
-      IF TG_OP = 'INSERT' THEN
-        NEW.uploaded_by := auth.uid();
-      ELSIF TG_TABLE_NAME = 'academic_resources' AND NEW.department_id IS DISTINCT FROM OLD.department_id THEN
-        RAISE EXCEPTION 'Departmental HOC cannot move a resource to another department';
+
+      IF NEW.access_scope IS DISTINCT FROM 'department_approved' THEN
+        RAISE EXCEPTION 'Departmental HOCs can only create department_approved timetables';
+      END IF;
+
+      SELECT c.id, c.current_level
+      INTO v_current_cohort_id, v_current_level
+      FROM public.cohorts c
+      WHERE c.is_current = true
+      LIMIT 1;
+
+      IF v_current_cohort_id IS NULL THEN
+        RAISE EXCEPTION 'No active COSScED cohort is currently configured';
+      END IF;
+
+      IF NEW.cohort_id IS DISTINCT FROM v_current_cohort_id
+         OR NEW.academic_level IS DISTINCT FROM v_current_level THEN
+        RAISE EXCEPTION 'Departmental HOCs can only create timetables for the active cohort and current academic level';
+      END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+      IF NEW.created_by IS DISTINCT FROM OLD.created_by
+         OR NEW.department_id IS DISTINCT FROM OLD.department_id
+         OR NEW.cohort_id IS DISTINCT FROM OLD.cohort_id
+         OR NEW.academic_level IS DISTINCT FROM OLD.academic_level
+         OR NEW.access_scope IS DISTINCT FROM OLD.access_scope THEN
+        RAISE EXCEPTION 'Departmental HOC cannot change timetable ownership, department, cohort, academic level, or access scope';
+      END IF;
+    END IF;
+
+  ELSIF TG_TABLE_NAME = 'academic_resources' THEN
+    IF TG_OP = 'INSERT' THEN
+      NEW.uploaded_by := auth.uid();
+
+      IF NEW.department_id IS NULL OR NOT public.is_active_department_hoc(NEW.department_id) THEN
+        RAISE EXCEPTION 'Only an active departmental HOC can upload resources for their department';
+      END IF;
+
+      IF NEW.access_scope IS DISTINCT FROM 'department_approved' THEN
+        RAISE EXCEPTION 'Departmental HOCs can only upload department_approved academic resources';
+      END IF;
+
+      SELECT c.id, c.current_level
+      INTO v_current_cohort_id, v_current_level
+      FROM public.cohorts c
+      WHERE c.is_current = true
+      LIMIT 1;
+
+      IF v_current_cohort_id IS NULL THEN
+        RAISE EXCEPTION 'No active COSScED cohort is currently configured';
+      END IF;
+
+      IF NEW.cohort_id IS DISTINCT FROM v_current_cohort_id
+         OR NEW.academic_level IS DISTINCT FROM v_current_level THEN
+        RAISE EXCEPTION 'Departmental HOCs can only upload academic resources for the active cohort and current academic level';
+      END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+      IF NEW.uploaded_by IS DISTINCT FROM OLD.uploaded_by
+         OR NEW.department_id IS DISTINCT FROM OLD.department_id
+         OR NEW.cohort_id IS DISTINCT FROM OLD.cohort_id
+         OR NEW.academic_level IS DISTINCT FROM OLD.academic_level
+         OR NEW.access_scope IS DISTINCT FROM OLD.access_scope THEN
+        RAISE EXCEPTION 'Departmental HOC cannot change resource ownership, department, cohort, academic level, or access scope';
+      END IF;
+    END IF;
+
+  ELSIF TG_TABLE_NAME = 'timetable_versions' THEN
+    IF TG_OP = 'INSERT' THEN
+      NEW.uploaded_by := auth.uid();
+
+      SELECT t.department_id, t.access_scope
+      INTO v_parent_dept_id, v_parent_scope
+      FROM public.timetables t
+      WHERE t.id = NEW.timetable_id;
+
+      IF v_parent_dept_id IS NULL
+         OR v_parent_scope IS DISTINCT FROM 'department_approved'
+         OR NOT public.is_active_department_hoc(v_parent_dept_id) THEN
+        RAISE EXCEPTION 'Only an active departmental HOC can upload versions for their department timetable';
+      END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+      IF NEW.uploaded_by IS DISTINCT FROM OLD.uploaded_by
+         OR NEW.timetable_id IS DISTINCT FROM OLD.timetable_id THEN
+        RAISE EXCEPTION 'Departmental HOC cannot change timetable version ownership or parent timetable';
       END IF;
     END IF;
   END IF;
+
   RETURN NEW;
 END;
 $$;
@@ -1540,7 +1693,8 @@ END;
 $$;
 
 -- 11.5 Privacy-Safe Community Post Creation RPC
--- - Pending & approved students may create anonymous posts only.
+-- - Pending & approved students may create anonymous posts ONLY in the shared
+--   anonymous feed (department_id is unconditionally forced to NULL).
 -- - Departmental HOCs may publish official posts ONLY within their own department
 --   (p_department_id IS NOT NULL and matches their active appointment).
 -- - General HOC may publish college-wide official posts (or department-scoped).
@@ -1560,6 +1714,7 @@ DECLARE
   v_actor uuid := auth.uid();
   v_post_id uuid;
   v_role_label text;
+  v_author_name text;
   v_appt_id uuid;
   v_dept_id uuid;
 BEGIN
@@ -1572,15 +1727,22 @@ BEGIN
       RAISE EXCEPTION 'Only registered active students can create anonymous community posts';
     END IF;
 
+    -- Shared anonymous feed: ignore any client-supplied department_id and force NULL
     INSERT INTO public.community_posts (
-      post_kind, title, body, department_id, public_author_id, official_role_label, official_appointment_id
+      post_kind, title, body, department_id, public_author_id, public_author_name, official_role_label, official_appointment_id
     ) VALUES (
-      'anonymous', p_title, p_body, p_department_id, NULL, NULL, NULL
+      'anonymous', p_title, p_body, NULL, NULL, NULL, NULL, NULL
     )
     RETURNING id INTO v_post_id;
 
   ELSIF p_post_kind = 'official' THEN
     IF public.is_developer_admin() THEN
+      SELECT da.label INTO v_author_name
+      FROM public.developer_admins da
+      WHERE da.user_id = v_actor
+        AND da.is_active = true
+      LIMIT 1;
+
       v_role_label := 'developer_admin';
       v_appt_id := NULL;
       v_dept_id := p_department_id;
@@ -1588,8 +1750,9 @@ BEGIN
       SELECT
         lp.position_type::text,
         la.id,
-        lp.department_id
-      INTO v_role_label, v_appt_id, v_dept_id
+        lp.department_id,
+        trim(sp.first_name || ' ' || sp.surname)
+      INTO v_role_label, v_appt_id, v_dept_id, v_author_name
       FROM public.leadership_appointments la
       JOIN public.leadership_positions lp ON lp.id = la.position_id
       JOIN public.student_profiles sp ON sp.id = la.holder_user_id
@@ -1616,9 +1779,9 @@ BEGIN
     END IF;
 
     INSERT INTO public.community_posts (
-      post_kind, title, body, department_id, public_author_id, official_role_label, official_appointment_id
+      post_kind, title, body, department_id, public_author_id, public_author_name, official_role_label, official_appointment_id
     ) VALUES (
-      'official', p_title, p_body, v_dept_id, v_actor, v_role_label, v_appt_id
+      'official', p_title, p_body, v_dept_id, v_actor, v_author_name, v_role_label, v_appt_id
     )
     RETURNING id INTO v_post_id;
   END IF;
@@ -1631,17 +1794,18 @@ END;
 $$;
 
 -- 11.6 Privacy-Safe Community Comment / Reply RPC
--- - Pending & approved students may comment/reply anonymously.
--- - Comments on anonymous posts MUST remain anonymous.
--- - Official identified comments are permitted only on official posts, strictly
---   within the caller's server-verified role scope (General HOC / Dev Admin
---   anywhere; Departmental HOC only on official posts in their own department).
--- - Role labels are strictly server-derived; clients cannot specify them.
+-- Public identity and role/badge are derived 100% on the server from auth.uid(),
+-- the parent post, and verified database records (no client identity flags):
+--   - Anonymous posts: comments and replies are ALWAYS anonymous.
+--   - Official posts + pending student: ALWAYS anonymous (no verified badge).
+--   - Official posts + approved student: real student identity + 'verified_student'.
+--   - Official posts + active HOC: real identity + 'general_hoc' or 'department_hoc'
+--     (Departmental HOCs remain restricted to their own department's official posts).
+--   - Official posts + developer admin: developer identity + 'developer_admin'.
 CREATE OR REPLACE FUNCTION public.create_community_comment(
   p_post_id uuid,
   p_body text,
-  p_parent_comment_id uuid DEFAULT NULL,
-  p_is_anonymous boolean DEFAULT true
+  p_parent_comment_id uuid DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql
@@ -1652,7 +1816,11 @@ DECLARE
   v_actor uuid := auth.uid();
   v_post public.community_posts%ROWTYPE;
   v_parent_post_id uuid;
+  v_student public.student_profiles%ROWTYPE;
   v_comment_id uuid;
+  v_is_anonymous boolean;
+  v_public_author_id uuid;
+  v_public_author_name text;
   v_role_label text;
   v_appt_id uuid;
   v_holder_dept_id uuid;
@@ -1685,54 +1853,92 @@ BEGIN
     END IF;
   END IF;
 
-  IF v_post.post_kind = 'anonymous' AND NOT p_is_anonymous THEN
-    RAISE EXCEPTION 'Comments on anonymous posts must remain anonymous';
-  END IF;
-
-  IF p_is_anonymous THEN
-    INSERT INTO public.community_comments (
-      post_id, parent_comment_id, is_anonymous, public_author_id, official_role_label, official_appointment_id, body
-    ) VALUES (
-      p_post_id, p_parent_comment_id, true, NULL, NULL, NULL, p_body
-    )
-    RETURNING id INTO v_comment_id;
+  IF v_post.post_kind = 'anonymous' THEN
+    -- Rule 1: Comments and replies under anonymous posts are ALWAYS anonymous
+    v_is_anonymous := true;
+    v_public_author_id := NULL;
+    v_public_author_name := NULL;
+    v_role_label := NULL;
+    v_appt_id := NULL;
   ELSE
-    -- Identified official comment on an official post
+    -- Parent post is 'official'
     IF public.is_developer_admin() THEN
+      SELECT da.label INTO v_public_author_name
+      FROM public.developer_admins da
+      WHERE da.user_id = v_actor
+        AND da.is_active = true
+      LIMIT 1;
+
+      v_is_anonymous := false;
+      v_public_author_id := v_actor;
       v_role_label := 'developer_admin';
       v_appt_id := NULL;
     ELSE
-      SELECT
-        lp.position_type::text,
-        la.id,
-        lp.department_id
-      INTO v_role_label, v_appt_id, v_holder_dept_id
-      FROM public.leadership_appointments la
-      JOIN public.leadership_positions lp ON lp.id = la.position_id
-      JOIN public.student_profiles sp ON sp.id = la.holder_user_id
-      WHERE la.holder_user_id = v_actor
-        AND la.status = 'active'
-        AND sp.approval_status = 'approved'
-      LIMIT 1;
+      SELECT * INTO v_student
+      FROM public.student_profiles sp
+      WHERE sp.id = v_actor;
 
-      IF v_role_label IS NULL THEN
-        RAISE EXCEPTION 'Ordinary students can only comment anonymously';
+      IF NOT FOUND OR v_student.approval_status = 'rejected' THEN
+        RAISE EXCEPTION 'Only registered active students can comment';
       END IF;
 
-      IF v_role_label = 'department_hoc' THEN
-        IF v_post.department_id IS NULL OR v_post.department_id <> v_holder_dept_id THEN
-          RAISE EXCEPTION 'Departmental HOCs cannot publish identified comments outside their department';
+      IF v_student.approval_status = 'pending' THEN
+        -- Pending students may participate anonymously and NEVER receive the verified badge
+        v_is_anonymous := true;
+        v_public_author_id := NULL;
+        v_public_author_name := NULL;
+        v_role_label := NULL;
+        v_appt_id := NULL;
+      ELSE
+        -- Approved student: check active HOC leadership first, otherwise VERIFIED STUDENT
+        v_public_author_name := trim(v_student.first_name || ' ' || v_student.surname);
+
+        SELECT
+          lp.position_type::text,
+          la.id,
+          lp.department_id
+        INTO v_role_label, v_appt_id, v_holder_dept_id
+        FROM public.leadership_appointments la
+        JOIN public.leadership_positions lp ON lp.id = la.position_id
+        WHERE la.holder_user_id = v_actor
+          AND la.status = 'active'
+        LIMIT 1;
+
+        IF v_role_label = 'department_hoc' THEN
+          IF v_post.department_id IS NULL OR v_post.department_id <> v_holder_dept_id THEN
+            RAISE EXCEPTION 'Departmental HOCs can only comment on official posts within their own department';
+          END IF;
+        ELSIF v_role_label IS NULL THEN
+          v_role_label := 'verified_student';
+          v_appt_id := NULL;
         END IF;
+
+        v_is_anonymous := false;
+        v_public_author_id := v_actor;
       END IF;
     END IF;
-
-    INSERT INTO public.community_comments (
-      post_id, parent_comment_id, is_anonymous, public_author_id, official_role_label, official_appointment_id, body
-    ) VALUES (
-      p_post_id, p_parent_comment_id, false, v_actor, v_role_label, v_appt_id, p_body
-    )
-    RETURNING id INTO v_comment_id;
   END IF;
+
+  INSERT INTO public.community_comments (
+    post_id,
+    parent_comment_id,
+    is_anonymous,
+    public_author_id,
+    public_author_name,
+    official_role_label,
+    official_appointment_id,
+    body
+  ) VALUES (
+    p_post_id,
+    p_parent_comment_id,
+    v_is_anonymous,
+    v_public_author_id,
+    v_public_author_name,
+    v_role_label,
+    v_appt_id,
+    p_body
+  )
+  RETURNING id INTO v_comment_id;
 
   INSERT INTO public.community_comment_identities (comment_id, author_id)
   VALUES (v_comment_id, v_actor);
@@ -1756,6 +1962,9 @@ GRANT EXECUTE ON FUNCTION public.current_student_department_id() TO authenticate
 
 REVOKE ALL ON FUNCTION public.current_student_cohort_id() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.current_student_cohort_id() TO authenticated;
+
+REVOKE ALL ON FUNCTION public.current_student_academic_level() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.current_student_academic_level() TO authenticated;
 
 REVOKE ALL ON FUNCTION public.is_active_general_hoc() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_active_general_hoc() TO authenticated;
@@ -1787,8 +1996,8 @@ GRANT EXECUTE ON FUNCTION public.end_hoc_appointment(uuid, public.leadership_app
 REVOKE ALL ON FUNCTION public.create_community_post(public.community_post_kind, text, text, uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.create_community_post(public.community_post_kind, text, text, uuid) TO authenticated;
 
-REVOKE ALL ON FUNCTION public.create_community_comment(uuid, text, uuid, boolean) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.create_community_comment(uuid, text, uuid, boolean) TO authenticated;
+REVOKE ALL ON FUNCTION public.create_community_comment(uuid, text, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.create_community_comment(uuid, text, uuid) TO authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 12. ROW-LEVEL SECURITY (RLS) POLICIES
@@ -1904,12 +2113,21 @@ CREATE POLICY community_posts_select_community_students_or_admin
 -- Inserts go strictly through create_community_post() RPC.
 CREATE POLICY community_posts_update_owner_or_admin
   ON public.community_posts FOR UPDATE TO authenticated
-  USING (public.is_post_owner(id) OR public.is_developer_admin())
-  WITH CHECK (public.is_post_owner(id) OR public.is_developer_admin());
+  USING (
+    (public.is_post_owner(id) AND public.is_active_community_student())
+    OR public.is_developer_admin()
+  )
+  WITH CHECK (
+    (public.is_post_owner(id) AND public.is_active_community_student())
+    OR public.is_developer_admin()
+  );
 
 CREATE POLICY community_posts_delete_owner_or_admin
   ON public.community_posts FOR DELETE TO authenticated
-  USING (public.is_post_owner(id) OR public.is_developer_admin());
+  USING (
+    (public.is_post_owner(id) AND public.is_active_community_student())
+    OR public.is_developer_admin()
+  );
 
 -- Private identities: ONLY Developer Admin can inspect anonymous authorship
 CREATE POLICY community_post_identities_select_developer_only
@@ -1931,13 +2149,23 @@ CREATE POLICY community_post_media_select_community
 CREATE POLICY community_post_media_insert_post_owner
   ON public.community_post_media FOR INSERT TO authenticated
   WITH CHECK (
-    (public.is_post_owner(post_id) OR public.is_developer_admin())
-    AND (public.is_active_community_student() OR public.is_developer_admin())
+    (
+      (public.is_post_owner(post_id) AND public.is_active_community_student())
+      OR public.is_developer_admin()
+    )
+    AND EXISTS (
+      SELECT 1 FROM public.community_posts cp
+      WHERE cp.id = community_post_media.post_id
+        AND cp.is_deleted = false
+    )
   );
 
 CREATE POLICY community_post_media_delete_post_owner
   ON public.community_post_media FOR DELETE TO authenticated
-  USING (public.is_post_owner(post_id) OR public.is_developer_admin());
+  USING (
+    (public.is_post_owner(post_id) AND public.is_active_community_student())
+    OR public.is_developer_admin()
+  );
 
 -- 12.9 community_post_likes (pending & approved students; individual user_ids kept private)
 CREATE POLICY community_post_likes_select_own_or_admin
@@ -1953,7 +2181,10 @@ CREATE POLICY community_post_likes_insert_community
 
 CREATE POLICY community_post_likes_delete_own
   ON public.community_post_likes FOR DELETE TO authenticated
-  USING (user_id = auth.uid());
+  USING (
+    user_id = auth.uid()
+    AND (public.is_active_community_student() OR public.is_developer_admin())
+  );
 
 -- 12.10 community_comments & private identities (pending & approved students)
 CREATE POLICY community_comments_select_community
@@ -1965,12 +2196,21 @@ CREATE POLICY community_comments_select_community
 
 CREATE POLICY community_comments_update_owner_or_admin
   ON public.community_comments FOR UPDATE TO authenticated
-  USING (public.is_comment_owner(id) OR public.is_developer_admin())
-  WITH CHECK (public.is_comment_owner(id) OR public.is_developer_admin());
+  USING (
+    (public.is_comment_owner(id) AND public.is_active_community_student())
+    OR public.is_developer_admin()
+  )
+  WITH CHECK (
+    (public.is_comment_owner(id) AND public.is_active_community_student())
+    OR public.is_developer_admin()
+  );
 
 CREATE POLICY community_comments_delete_owner_or_admin
   ON public.community_comments FOR DELETE TO authenticated
-  USING (public.is_comment_owner(id) OR public.is_developer_admin());
+  USING (
+    (public.is_comment_owner(id) AND public.is_active_community_student())
+    OR public.is_developer_admin()
+  );
 
 CREATE POLICY community_comment_identities_select_developer_only
   ON public.community_comment_identities FOR SELECT TO authenticated
@@ -1978,10 +2218,10 @@ CREATE POLICY community_comment_identities_select_developer_only
 
 -- 12.11 timetables & timetable_versions
 --   - Pending students have ZERO access.
---   - cohort_approved requires is_approved_student() AND cohort_id = current_student_cohort_id().
---   - department_approved requires is_approved_student() AND cohort_id AND department_id match.
+--   - cohort_approved requires is_approved_student(), cohort_id, and academic_level match.
+--   - department_approved requires is_approved_student(), cohort_id, academic_level, and department_id match.
 --   - General HOC CANNOT create, edit, or delete departmental timetables.
---   - Departmental HOC can manage ONLY their own department's timetables.
+--   - Departmental HOC can manage ONLY department_approved timetables in their own department.
 CREATE POLICY timetables_select_scoped
   ON public.timetables FOR SELECT TO authenticated
   USING (
@@ -1991,6 +2231,7 @@ CREATE POLICY timetables_select_scoped
       is_active = true
       AND public.is_approved_student()
       AND cohort_id = public.current_student_cohort_id()
+      AND academic_level = public.current_student_academic_level()
       AND (
         access_scope = 'cohort_approved'
         OR (
@@ -2005,11 +2246,19 @@ CREATE POLICY timetables_write_authorized
   ON public.timetables FOR ALL TO authenticated
   USING (
     public.is_developer_admin()
-    OR (department_id IS NOT NULL AND public.is_active_department_hoc(department_id))
+    OR (
+      department_id IS NOT NULL
+      AND access_scope = 'department_approved'
+      AND public.is_active_department_hoc(department_id)
+    )
   )
   WITH CHECK (
     public.is_developer_admin()
-    OR (department_id IS NOT NULL AND public.is_active_department_hoc(department_id))
+    OR (
+      department_id IS NOT NULL
+      AND access_scope = 'department_approved'
+      AND public.is_active_department_hoc(department_id)
+    )
   );
 
 CREATE POLICY timetable_versions_select_scoped
@@ -2025,6 +2274,7 @@ CREATE POLICY timetable_versions_select_scoped
             t.is_active = true
             AND public.is_approved_student()
             AND t.cohort_id = public.current_student_cohort_id()
+            AND t.academic_level = public.current_student_academic_level()
             AND (
               t.access_scope = 'cohort_approved'
               OR (
@@ -2045,7 +2295,11 @@ CREATE POLICY timetable_versions_write_authorized
       WHERE t.id = timetable_versions.timetable_id
         AND (
           public.is_developer_admin()
-          OR (t.department_id IS NOT NULL AND public.is_active_department_hoc(t.department_id))
+          OR (
+            t.department_id IS NOT NULL
+            AND t.access_scope = 'department_approved'
+            AND public.is_active_department_hoc(t.department_id)
+          )
         )
     )
   )
@@ -2055,26 +2309,31 @@ CREATE POLICY timetable_versions_write_authorized
       WHERE t.id = timetable_versions.timetable_id
         AND (
           public.is_developer_admin()
-          OR (t.department_id IS NOT NULL AND public.is_active_department_hoc(t.department_id))
+          OR (
+            t.department_id IS NOT NULL
+            AND t.access_scope = 'department_approved'
+            AND public.is_active_department_hoc(t.department_id)
+          )
         )
     )
   );
 
 -- 12.12 academic_resources
 --   - Pending students have ZERO access.
---   - cohort_approved verifies student's cohort_id matches resource cohort_id.
---   - department_approved verifies BOTH cohort_id and department_id match.
+--   - cohort_approved requires is_approved_student(), cohort_id, and academic_level match.
+--   - department_approved requires is_approved_student(), cohort_id, academic_level, and department_id match.
 --   - General HOC CANNOT create, edit, or delete departmental resources.
---   - Departmental HOC manages ONLY resources in their own department.
+--   - Departmental HOC manages ONLY department_approved resources in their own department.
 CREATE POLICY academic_resources_select_scoped
   ON public.academic_resources FOR SELECT TO authenticated
   USING (
     public.is_developer_admin()
-    OR public.is_active_department_hoc(department_id)
+    OR (department_id IS NOT NULL AND public.is_active_department_hoc(department_id))
     OR (
       is_published = true
       AND public.is_approved_student()
       AND cohort_id = public.current_student_cohort_id()
+      AND academic_level = public.current_student_academic_level()
       AND (
         access_scope = 'cohort_approved'
         OR (
@@ -2089,11 +2348,19 @@ CREATE POLICY academic_resources_write_authorized
   ON public.academic_resources FOR ALL TO authenticated
   USING (
     public.is_developer_admin()
-    OR public.is_active_department_hoc(department_id)
+    OR (
+      department_id IS NOT NULL
+      AND access_scope = 'department_approved'
+      AND public.is_active_department_hoc(department_id)
+    )
   )
   WITH CHECK (
     public.is_developer_admin()
-    OR public.is_active_department_hoc(department_id)
+    OR (
+      department_id IS NOT NULL
+      AND access_scope = 'department_approved'
+      AND public.is_active_department_hoc(department_id)
+    )
   );
 
 -- 12.13 notifications, notification_preferences, push_subscriptions
